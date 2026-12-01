@@ -5,12 +5,43 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Bounce Blast</title>
-<link rel="stylesheet" href="style.css">
+<style>
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;touch-action:none}
+html,body{width:100%;height:100%;overflow:hidden;background:#1a1c2c;font-family:'Courier New',monospace;font-weight:bold}
+canvas{position:fixed;left:0;top:0;width:100vw;height:100vh}
+#ui{position:fixed;inset:0;pointer-events:none}
+.hud{position:absolute;top:calc(12px + env(safe-area-inset-top));left:14px;right:14px;display:none;justify-content:space-between;color:#fff;text-shadow:3px 3px 0 #1a1c2c}
+.dist{font-size:34px}.dist small{font-size:15px}
+.biome{font-size:12px;color:#ffcd75}
+.coins{font-size:20px;background:#1a1c2c;border:3px solid #fff;padding:4px 10px;height:fit-content}
+.combo{position:absolute;top:100px;right:14px;color:#ffcd75;font-size:32px;text-shadow:3px 3px 0 #b13e53;display:none;text-align:right}
+.combo small{display:block;font-size:12px;color:#fff}
+.power{position:absolute;top:100px;left:14px;display:none;align-items:center;gap:8px;color:#fff;font-size:13px;text-shadow:2px 2px 0 #1a1c2c}
+.bar{width:90px;height:10px;background:#1a1c2c;border:3px solid #fff}
+.bar div{height:100%;width:100%;background:#73eff7}
+.boostbar{position:absolute;bottom:calc(30px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:60%;height:16px;background:#1a1c2c;border:3px solid #fff;display:none}
+.boostbar div{height:100%;width:100%;background:#ffcd75}
+.hint{position:absolute;bottom:90px;width:100%;text-align:center;color:#fff;font-size:17px;text-shadow:3px 3px 0 #1a1c2c;animation:bl 1s steps(2) infinite;display:none}
+@keyframes bl{50%{opacity:0}}
+.panel{position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;background:rgba(26,28,44,.93);color:#fff;pointer-events:auto;padding:20px;text-align:center}
+.panel.show{display:flex}
+.panel h1{font-size:40px;color:#ffcd75;text-shadow:4px 4px 0 #b13e53;margin-bottom:10px}
+.panel h2{font-size:26px;color:#ffcd75;margin-bottom:10px}
+.panel p{margin-bottom:10px}
+.btn{pointer-events:auto;font-family:inherit;font-weight:bold;font-size:20px;background:#ffcd75;color:#1a1c2c;border:4px solid #1a1c2c;outline:4px solid #fff;padding:10px 28px;margin:10px;box-shadow:0 6px 0 #ef7d57}
+.btn.alt{background:#73eff7;box-shadow:0 6px 0 #3b5dc9}
+.shop{width:100%;max-width:360px;max-height:50vh;overflow-y:auto;pointer-events:auto}
+.item{display:flex;justify-content:space-between;align-items:center;background:#333c57;border:3px solid #fff;padding:8px 10px;margin:8px 0;text-align:left;font-size:15px}
+.item span{display:block;font-size:11px;color:#94b0c2}
+.item button{pointer-events:auto;font-family:inherit;font-weight:bold;background:#ffcd75;border:3px solid #1a1c2c;padding:6px 10px}
+.item button:disabled{opacity:.35}
+.best{color:#73eff7;margin-bottom:12px}
+</style>
 </head>
 <body>
 <canvas id="c"></canvas>
 <div id="ui">
-  <div class="hud" id="hud" style="display:none">
+  <div class="hud" id="hud">
     <div><div class="dist"><span id="dist">0</span><small> m</small></div><div class="biome" id="biomeName">PRAIRIE</div></div>
     <div class="coins">$ <span id="coins">0</span></div>
   </div>
@@ -41,6 +72,440 @@
     <button class="btn alt" id="toMenu">MENU</button>
   </div>
 </div>
-<script src="game.js"></script>
+
+<script>
+const $ = id => document.getElementById(id);
+const cv = $('c'), ctx = cv.getContext('2d');
+let W, H;
+function resize(){ W = cv.width = innerWidth; H = cv.height = innerHeight; }
+addEventListener('resize', resize); resize();
+
+// ============ SAUVEGARDE ============
+let save;
+try { save = JSON.parse(localStorage.getItem('bb_save')); } catch(e) { save = null; }
+if(!save || !save.up) save = { best: 0, bank: 0, up: { bounce: 0, boost: 0 } };
+function persist(){ try { localStorage.setItem('bb_save', JSON.stringify(save)); } catch(e) {} }
+
+// ============ SONS (WebAudio) ============
+let AC = null;
+function beep(freq, dur, type, vol){
+  try{
+    if(!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    if(AC.state === 'suspended') AC.resume();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || 'square'; o.frequency.value = freq;
+    g.gain.value = vol || .05;
+    g.gain.exponentialRampToValueAtTime(.0001, AC.currentTime + dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime + dur);
+  }catch(e){}
+}
+
+// ============ CONSTANTES ============
+const G = 900, UNIT = 10, GROUND_Y = 1000, START_X = 0, BIOME_LEN = 6000;
+const BIOMES = [
+  { name: 'PRAIRIE',     sky: '#73eff7', ground: '#38b764', dark: '#257179', fx: null },
+  { name: 'VILLE',       sky: '#566c86', ground: '#5d5d5d', dark: '#333c57', fx: 'rain' },
+  { name: 'DESERT',      sky: '#ffcd75', ground: '#ef7d57', dark: '#b13e53', fx: 'dust' },
+  { name: 'ANTARCTIQUE', sky: '#c6e8ff', ground: '#f4f4f4', dark: '#94b0c2', fx: 'snow' },
+  { name: 'VOLCAN',      sky: '#3b1e3a', ground: '#4a2f2f', dark: '#b13e53', fx: 'ember' },
+  { name: 'ESPACE',      sky: '#1a1c2c', ground: '#5d275d', dark: '#29366f', fx: 'stars' }
+];
+const SHOP = [
+  { id: 'bounce', name: 'REBOND+',    desc: 'Ressorts plus forts',        cost: 50 },
+  { id: 'boost',  name: 'REACTEUR+',  desc: 'Plus de carburant boost',    cost: 80 }
+];
+
+// ============ ETAT ============
+let state = 'menu'; // menu | shop | aim | fly | barrel | over
+let P, cam, objs, parts, popups, weather, barrel, boostFuel, boosting, shield;
+let runCoins, combo, comboT, power, stats, nextSpawnX;
+let aim = { on: false, sx: 0, sy: 0, x: 0, y: 0 };
+let biome = BIOMES[0], lastBiome = -1, time = 0;
+
+function newRun(){
+  P = { x: 0, y: GROUND_Y - 6, vx: 0, vy: 0, r: 6, rot: 0, squash: 1, invincible: 0 };
+  cam = { x: -W / 2, y: GROUND_Y - H * .6, zoom: 1 };
+  objs = []; parts = []; popups = []; weather = [];
+  boostFuel = 1; boosting = false; shield = false;
+  runCoins = 0; combo = 0; comboT = 0; power = null; barrel = null;
+  stats = { rings: 0, pops: 0 };
+  nextSpawnX = 300; lastBiome = -1; biome = BIOMES[0];
+  fillObjects();
+}
+
+// ============ OBJETS ============
+function biomeAt(x){ return BIOMES[Math.floor(Math.max(0, x) / BIOME_LEN) % BIOMES.length]; }
+function spawnRandom(x){
+  const r = Math.random();
+  const y = GROUND_Y - 60 - Math.random() * 500;
+  if(r < .18) objs.push({ t: 'coin', x, y, r: 6 });
+  else if(r < .30) objs.push({ t: 'spring', x, y: GROUND_Y - 10, w: 22, h: 10 });
+  else if(r < .38) objs.push({ t: 'house', x, y: GROUND_Y - 40, w: 40, h: 40 });
+  else if(r < .46) objs.push({ t: 'barrel', x, y, r: 9, angle: 0, used: false });
+  else if(r < .54) objs.push({ t: 'balloon', x, y, r: 8 });
+  else if(r < .60 && x > 800) objs.push({ t: 'bomb', x, y, r: 7 });
+  else if(r < .70) for(let k = 0; k < 4; k++) objs.push({ t: 'ring', x: x + k * 26, y, r: 8, hit: false });
+  else if(r < .75) objs.push({ t: 'item', x, y, r: 8, kind: ['magnet', 'shield', 'frenzy'][Math.floor(Math.random() * 3)] });
+}
+function fillObjects(){
+  const limit = P.x + W / cam.zoom + 1500;
+  while(nextSpawnX < limit){ spawnRandom(nextSpawnX); nextSpawnX += 140 + Math.random() * 120; }
+}
+
+// ============ EFFETS ============
+function burst(x, y, n, col, spd, life, size){
+  for(let i = 0; i < n; i++){
+    const a = Math.random() * Math.PI * 2, s = Math.random() * spd;
+    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life, max: life, col, size: size || 2 });
+  }
+}
+function popup(x, y, txt, col){ popups.push({ x, y, txt, col, life: 1.2 }); }
+function givePower(kind){
+  power = { kind, t: 6 };
+  beep(880, .2, 'triangle', .06);
+  popup(P.x, P.y - 20, kind === 'magnet' ? 'AIMANT !' : 'FRENZY !', '#73eff7');
+}
+function addCombo(){
+  combo++; comboT = 2;
+  beep(500 + combo * 60, .1, 'square', .04);
+  if(combo === 4) givePower('frenzy');
+}
+function hurt(){
+  if(shield){ shield = false; burst(P.x, P.y, 12, '#73eff7', 120, .4, 2); beep(200, .2, 'sawtooth', .05); return; }
+  if(P.invincible > 0) return;
+  burst(P.x, P.y, 20, '#b13e53', 160, .6, 2);
+  beep(100, .4, 'sawtooth', .07);
+  gameOver();
+}
+
+// ============ ACTIONS ============
+function launch(dx, dy){
+  const sp = Math.min(900, Math.hypot(dx, dy) * 4.2) * (1 + save.up.bounce * .05);
+  const a = Math.atan2(dy, dx);
+  P.vx = Math.cos(a) * sp; P.vy = Math.sin(a) * sp;
+  if(P.vx < 100) P.vx = 100;
+  state = 'fly'; P.squash = .6; combo = 0; comboT = 0;
+  burst(P.x, P.y, 8, '#fff', 80, .3, 1);
+  beep(300, .15, 'square', .05);
+}
+function enterBarrel(o){
+  state = 'barrel'; barrel = o; o.used = true; boosting = false;
+  P.x = o.x; P.y = o.y; P.vx = 0; P.vy = 0;
+  popup(o.x, o.y - 20, 'TAPE !', '#ffcd75');
+  beep(400, .1, 'triangle', .05);
+}
+function launchFromBarrel(){
+  const a = barrel.angle;
+  P.vx = Math.cos(a) * 520 + 150; P.vy = Math.sin(a) * 520 - 150;
+  state = 'fly'; P.invincible = .3; barrel = null;
+  burst(P.x, P.y, 14, '#ffcd75', 150, .4, 2);
+  beep(700, .2, 'square', .06);
+}
+function gameOver(){
+  if(state === 'over') return;
+  state = 'over'; boosting = false;
+  const dist = Math.floor(Math.max(0, (P.x - START_X) / UNIT));
+  const earned = Math.floor(runCoins + dist / 10);
+  const isBest = dist > save.best;
+  if(isBest) save.best = dist;
+  save.bank += earned; persist();
+  $('finalDist').textContent = dist + ' m';
+  $('earned').textContent = earned;
+  $('newBest').textContent = isBest ? 'NOUVEAU RECORD !' : '';
+  $('over').classList.add('show');
+  $('hud').style.display = 'none';
+  $('power').style.display = 'none';
+  $('boostbar').style.display = 'none';
+  $('combo').style.display = 'none';
+  $('hint').style.display = 'none';
+}
+
+// ============ UPDATE ============
+function update(dt){
+  if(state === 'menu' || state === 'shop' || state === 'over'){ if(P) tickFx(dt); return; }
+  if(state === 'aim'){ P.rot += dt; updateCamera(dt); updateHUD(); return; }
+
+  if(state === 'barrel'){
+    const o = barrel;
+    o.angle += dt * 4;
+    P.x = o.x + Math.cos(o.angle) * 14; P.y = o.y + Math.sin(o.angle) * 14;
+    P.rot = o.angle;
+    tickFx(dt); updateCamera(dt); updateHUD();
+    return;
+  }
+
+  // vol
+  const frenzy = power && power.kind === 'frenzy';
+  P.vy += G * (frenzy ? .7 : 1) * dt;
+  if(boosting && boostFuel > 0){
+    P.vy -= 500 * dt; P.vx += 60 * dt;
+    boostFuel -= dt * (.35 - save.up.boost * .03);
+    burst(P.x, P.y + 4, 1, '#ffcd75', 40, .25, 2);
+    if(boostFuel <= 0){ boostFuel = 0; boosting = false; }
+  }
+  P.x += P.vx * dt; P.y += P.vy * dt;
+  P.vx *= (1 - dt * .12);
+  P.rot += P.vx * dt * .01;
+  P.squash += (1 - P.squash) * dt * 6;
+  if(P.invincible > 0) P.invincible -= dt;
+  if(power){ power.t -= dt; if(power.t <= 0) power = null; }
+  if(comboT > 0){ comboT -= dt; if(comboT <= 0) combo = 0; }
+
+  // sol
+  if(P.y + P.r >= GROUND_Y){
+    P.y = GROUND_Y - P.r;
+    if(P.vy > 80){ burst(P.x, P.y + 4, 6, '#fff', 60, .3, 1); beep(150, .08, 'square', .04); }
+    P.vy = P.vy > 0 ? -P.vy * .55 : P.vy;
+    P.squash = .55;
+    P.vx *= .93;
+    if(Math.abs(P.vy) < 40 && Math.abs(P.vx) < 25){ P.vx = 0; P.vy = 0; gameOver(); return; }
+  }
+  if(P.y < -3000) P.y = -3000;
+
+  // objets
+  const magnet = power && power.kind === 'magnet';
+  for(const o of objs){
+    if(o.dead) continue;
+    if(o.t === 'coin'){
+      const d = Math.hypot(o.x - P.x, o.y - P.y);
+      if(magnet && d < 120){ o.x += (P.x - o.x) * dt * 6; o.y += (P.y - o.y) * dt * 6; }
+      if(d < o.r + P.r){ o.dead = true; runCoins++; popup(o.x, o.y - 8, '+1', '#ffcd75'); beep(1000, .06, 'square', .03); }
+    } else if(Math.abs(o.x - P.x) > 80) continue;
+    else if(o.t === 'spring'){
+      if(P.vy > 0 && Math.abs(o.x - P.x) < o.w / 2 + 4 && P.y + P.r > o.y && P.y < o.y + o.h + 6){
+        P.vy = -(700 + save.up.bounce * 40); P.squash = 1.4;
+        burst(o.x, o.y, 10, '#ffcd75', 100, .4, 2); beep(600, .12, 'triangle', .06);
+      }
+    } else if(o.t === 'house'){
+      if(P.x > o.x - o.w / 2 && P.x < o.x + o.w / 2 && P.y + P.r > o.y - 4 && P.y < o.y + o.h){
+        if(P.vy > 0 && P.y < o.y + 6){
+          P.vy = -(1150 + save.up.bounce * 40); P.squash = 1.6;
+          burst(o.x, o.y, 18, '#73eff7', 150, .6, 2);
+          popup(o.x, o.y - 30, 'TRAMPOLINE !', '#73eff7');
+          beep(800, .25, 'triangle', .07); addCombo();
+        } else { P.vx *= .4; P.vy = -80; }
+      }
+    } else if(o.t === 'barrel'){
+      if(!o.used && Math.hypot(o.x - P.x, o.y - P.y) < o.r + P.r) enterBarrel(o);
+    } else if(o.t === 'bomb'){
+      if(Math.hypot(o.x - P.x, o.y - P.y) < o.r + P.r - 1){ o.dead = true; hurt(); if(state === 'over') return; }
+    } else if(o.t === 'balloon'){
+      if(Math.hypot(o.x - P.x, o.y - P.y) < o.r + P.r){
+        o.dead = true; P.vy = -300 - save.up.bounce * 20; P.vx += 70; stats.pops++;
+        burst(o.x, o.y, 14, '#b13e53', 130, .5, 2); beep(700, .1, 'square', .05); addCombo();
+      }
+    } else if(o.t === 'ring'){
+      if(!o.hit && Math.abs(o.x - P.x) < 6 && Math.abs(o.y - P.y) < o.r + 4){
+        o.hit = true; stats.rings++; P.vx *= 1.15; boostFuel = Math.min(1, boostFuel + .3);
+        burst(o.x, o.y, 14, '#73eff7', 120, .5, 2); popup(o.x, o.y - 14, '+BOOST', '#73eff7');
+        beep(900, .1, 'triangle', .05); addCombo();
+      }
+    } else if(o.t === 'item'){
+      if(Math.hypot(o.x - P.x, o.y - P.y) < o.r + P.r + 2){
+        o.dead = true;
+        if(o.kind === 'shield'){ shield = true; popup(o.x, o.y - 14, 'BOUCLIER !', '#73eff7'); beep(800, .15, 'triangle', .05); }
+        else givePower(o.kind);
+      }
+    }
+  }
+  objs = objs.filter(o => !o.dead && o.x > P.x - 1500);
+
+  biome = biomeAt(P.x);
+  const bi = Math.floor(Math.max(0, P.x) / BIOME_LEN);
+  if(bi !== lastBiome){ lastBiome = bi; if(bi > 0) popup(P.x + 40, P.y - 60, 'ZONE : ' + biome.name, '#ffcd75'); }
+
+  fillObjects(); tickFx(dt); updateCamera(dt); updateHUD();
+}
+
+function tickFx(dt){
+  for(const p of parts){ p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; p.life -= dt; }
+  parts = parts.filter(p => p.life > 0);
+  for(const p of popups){ p.y -= 30 * dt; p.life -= dt; }
+  popups = popups.filter(p => p.life > 0);
+  if(biome.fx && weather.length < 90){
+    weather.push({ x: cam.x + Math.random() * W / cam.zoom, y: cam.y - 20, v: 40 + Math.random() * 80 });
+  }
+  for(const w of weather){ w.y += w.v * dt; }
+  weather = weather.filter(w => w.y < cam.y + H / cam.zoom + 20 && w.x > cam.x - 50);
+}
+
+function updateCamera(dt){
+  const sp = Math.hypot(P.vx, P.vy);
+  const tz = Math.max(.62, 1 - sp / 1700);
+  cam.zoom += (tz - cam.zoom) * Math.min(1, dt * 2.5);
+  const vw = W / cam.zoom, vh = H / cam.zoom;
+  const tx = P.x - vw * .35 + Math.max(-30, Math.min(80, P.vx * .12));
+  const ty = P.y - vh * .55;
+  cam.x += (tx - cam.x) * Math.min(1, dt * 6);
+  cam.y += (ty - cam.y) * Math.min(1, dt * 6);
+}
+
+// ============ RENDU ============
+function render(){
+  ctx.fillStyle = biome.sky; ctx.fillRect(0, 0, W, H);
+  if(!P) return;
+  ctx.save();
+  ctx.scale(cam.zoom, cam.zoom);
+  ctx.translate(-cam.x, -cam.y);
+  const vw = W / cam.zoom, vh = H / cam.zoom;
+
+  // sol
+  ctx.fillStyle = biome.ground; ctx.fillRect(cam.x - 50, GROUND_Y, vw + 100, vh + 400);
+  ctx.fillStyle = biome.dark; ctx.fillRect(cam.x - 50, GROUND_Y, vw + 100, 6);
+
+  // objets
+  ctx.font = 'bold 8px "Courier New",monospace'; ctx.textAlign = 'center';
+  for(const o of objs){
+    if(o.x < cam.x - 60 || o.x > cam.x + vw + 60) continue;
+    if(o.t === 'coin'){ ctx.fillStyle = '#ffcd75'; ctx.fillRect(o.x - 4, o.y - 4, 8, 8); ctx.fillStyle = '#fff'; ctx.fillRect(o.x - 2, o.y - 2, 2, 2); }
+    else if(o.t === 'spring'){ ctx.fillStyle = '#ffcd75'; ctx.fillRect(o.x - o.w / 2, o.y, o.w, o.h); ctx.fillStyle = '#b13e53'; ctx.fillRect(o.x - o.w / 2, o.y + o.h - 3, o.w, 3); }
+    else if(o.t === 'house'){
+      ctx.fillStyle = '#94b0c2'; ctx.fillRect(o.x - o.w / 2, o.y, o.w, o.h);
+      ctx.fillStyle = '#b13e53'; ctx.beginPath(); ctx.moveTo(o.x - o.w / 2 - 4, o.y); ctx.lineTo(o.x, o.y - 14); ctx.lineTo(o.x + o.w / 2 + 4, o.y); ctx.fill();
+      ctx.fillStyle = '#73eff7'; ctx.fillRect(o.x - 6, o.y + 16, 12, 10);
+      ctx.fillStyle = '#ffcd75'; ctx.fillRect(o.x - o.w / 2, o.y - 2, o.w, 3);
+    }
+    else if(o.t === 'barrel' && !o.used){ ctx.fillStyle = '#ef7d57'; ctx.beginPath(); ctx.arc(o.x, o.y, o.r, 0, 6.3); ctx.fill(); ctx.strokeStyle = '#ffcd75'; ctx.lineWidth = 2; ctx.stroke(); }
+    else if(o.t === 'bomb'){ ctx.fillStyle = '#1a1c2c'; ctx.beginPath(); ctx.arc(o.x, o.y, o.r, 0, 6.3); ctx.fill(); ctx.fillStyle = '#ffcd75'; ctx.fillRect(o.x, o.y - o.r - 3, 2, 3); }
+    else if(o.t === 'balloon'){ ctx.fillStyle = '#b13e53'; ctx.beginPath(); ctx.arc(o.x, o.y, o.r, 0, 6.3); ctx.fill(); ctx.fillStyle = '#fff'; ctx.fillRect(o.x - 3, o.y - 4, 2, 2); }
+    else if(o.t === 'ring'){ ctx.fillStyle = o.hit ? '#566c86' : '#73eff7'; ctx.fillRect(o.x - 3, o.y - 8, 6, 16); }
+    else if(o.t === 'item'){ ctx.fillStyle = '#ffcd75'; ctx.fillRect(o.x - 6, o.y - 6, 12, 12); ctx.fillStyle = '#1a1c2c'; ctx.fillText(o.kind[0].toUpperCase(), o.x, o.y + 3); }
+  }
+
+  // trajectoire de visée
+  if(state === 'aim' && aim.on){
+    const dx = aim.sx - aim.x, dy = aim.sy - aim.y;
+    const a = Math.atan2(dy, dx), sp = Math.min(900, Math.hypot(dx, dy) * 4.2);
+    ctx.fillStyle = '#fff';
+    for(let i = 1; i < 14; i++){
+      const t = i * .08;
+      ctx.fillRect(P.x + Math.cos(a) * sp * t, P.y + Math.sin(a) * sp * t + 450 * t * t, 3, 3);
+    }
+  }
+  // flèche du tonneau
+  if(state === 'barrel'){
+    ctx.strokeStyle = '#ffcd75'; ctx.lineWidth = 2; ctx.beginPath();
+    ctx.moveTo(barrel.x, barrel.y); ctx.lineTo(barrel.x + Math.cos(barrel.angle) * 30, barrel.y + Math.sin(barrel.angle) * 30); ctx.stroke();
+    ctx.fillStyle = '#ef7d57'; ctx.beginPath(); ctx.arc(barrel.x, barrel.y, barrel.r, 0, 6.3); ctx.fill();
+  }
+  // héros
+  if(state !== 'over'){
+    ctx.save(); ctx.translate(P.x, P.y);
+    ctx.rotate(state === 'barrel' ? barrel.angle + Math.PI / 2 : P.rot);
+    ctx.scale(1 + (1 - P.squash) * .5, P.squash);
+    ctx.fillStyle = '#ef7d57'; ctx.fillRect(-6, -6, 12, 12);
+    ctx.fillStyle = '#fff'; ctx.fillRect(-4, -3, 3, 3); ctx.fillRect(1, -3, 3, 3);
+    ctx.fillStyle = '#1a1c2c'; ctx.fillRect(-3, -2, 1, 1); ctx.fillRect(2, -2, 1, 1);
+    if(shield){ ctx.strokeStyle = '#73eff7'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(0, 0, 11, 0, 6.3); ctx.stroke(); }
+    ctx.restore();
+  }
+  // particules
+  for(const p of parts){ ctx.globalAlpha = Math.max(0, p.life / p.max); ctx.fillStyle = p.col; ctx.fillRect(p.x, p.y, p.size, p.size); }
+  ctx.globalAlpha = 1;
+  // textes
+  ctx.font = 'bold 8px "Courier New",monospace'; ctx.textAlign = 'center';
+  for(const p of popups){
+    ctx.globalAlpha = Math.min(1, p.life * 2);
+    ctx.fillStyle = '#1a1c2c'; ctx.fillText(p.txt, p.x + 1, p.y + 1);
+    ctx.fillStyle = p.col; ctx.fillText(p.txt, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+  // météo
+  if(biome.fx){
+    ctx.fillStyle = biome.fx === 'stars' ? '#fff' : 'rgba(255,255,255,.75)';
+    for(const w of weather) ctx.fillRect(w.x, w.y, 2, biome.fx === 'rain' ? 6 : 2);
+  }
+  ctx.restore();
+
+  // flèche de visée (écran)
+  if(state === 'aim' && aim.on){
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.beginPath();
+    ctx.moveTo(aim.sx, aim.sy); ctx.lineTo(aim.x, aim.y); ctx.stroke();
+  }
+}
+
+function updateHUD(){
+  $('dist').textContent = Math.floor(Math.max(0, (P.x - START_X) / UNIT));
+  $('coins').textContent = runCoins;
+  $('biomeName').textContent = biome.name;
+  $('boostbar').style.display = state === 'fly' ? 'block' : 'none';
+  $('boostfill').style.width = (boostFuel * 100) + '%';
+  $('power').style.display = power ? 'flex' : 'none';
+  if(power){
+    $('powerName').textContent = power.kind === 'magnet' ? 'AIMANT' : 'FRENZY';
+    $('powerFill').style.width = (power.t / 6 * 100) + '%';
+  }
+  $('combo').style.display = combo >= 2 ? 'block' : 'none';
+  $('comboNum').textContent = 'x' + combo;
+  $('hint').style.display = state === 'aim' ? 'block' : 'none';
+}
+
+// ============ CONTROLES ============
+function cvPos(e){ const t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e; return { x: t.clientX, y: t.clientY }; }
+function down(e){
+  if(e.target !== cv) return;
+  e.preventDefault();
+  if(state === 'barrel'){ launchFromBarrel(); return; }
+  if(state === 'aim'){ const p = cvPos(e); aim = { on: true, sx: p.x, sy: p.y, x: p.x, y: p.y }; return; }
+  if(state === 'fly' && boostFuel > 0) boosting = true;
+}
+function move(e){ if(aim.on){ const p = cvPos(e); aim.x = p.x; aim.y = p.y; } }
+function up(e){
+  if(aim.on){
+    aim.on = false;
+    const dx = aim.sx - aim.x, dy = aim.sy - aim.y;
+    if(Math.hypot(dx, dy) > 10) launch(dx, dy);
+  }
+  boosting = false;
+}
+cv.addEventListener('touchstart', down, { passive: false });
+cv.addEventListener('touchmove', move, { passive: false });
+cv.addEventListener('touchend', up);
+cv.addEventListener('mousedown', down);
+addEventListener('mousemove', move);
+addEventListener('mouseup', up);
+
+// ============ BOUCLE ============
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(.033, (now - last) / 1000); last = now; time += dt;
+  update(dt); render(); requestAnimationFrame(loop);
+}
+
+// ============ MENUS ============
+function refreshMenu(){
+  $('best').textContent = save.best;
+  $('bank').textContent = save.bank;
+  $('bank2').textContent = save.bank;
+}
+function startRun(){
+  $('menu').classList.remove('show'); $('over').classList.remove('show'); $('shop').classList.remove('show');
+  $('hud').style.display = 'flex';
+  newRun(); state = 'aim';
+}
+function renderShop(){
+  const list = $('shopList'); list.innerHTML = '';
+  for(const it of SHOP){
+    const lvl = save.up[it.id] || 0, cost = it.cost * (lvl + 1);
+    const div = document.createElement('div'); div.className = 'item';
+    div.innerHTML = '<div>' + it.name + ' niv.' + lvl + '<span>' + it.desc + '</span></div>';
+    const b = document.createElement('button'); b.textContent = cost + '$';
+    b.disabled = save.bank < cost || lvl >= 10;
+    b.onclick = () => {
+      if(save.bank >= cost){ save.bank -= cost; save.up[it.id] = lvl + 1; persist(); refreshMenu(); renderShop(); }
+    };
+    div.appendChild(b); list.appendChild(div);
+  }
+}
+$('play').onclick = startRun;
+$('again').onclick = startRun;
+$('toMenu').onclick = () => { $('over').classList.remove('show'); $('menu').classList.add('show'); refreshMenu(); state = 'menu'; };
+$('shopBtn').onclick = () => { $('menu').classList.remove('show'); $('shop').classList.add('show'); renderShop(); state = 'shop'; };
+$('backBtn').onclick = () => { $('shop').classList.remove('show'); $('menu').classList.add('show'); refreshMenu(); state = 'menu'; };
+
+refreshMenu();
+requestAnimationFrame(loop);
+</script>
 </body>
 </html>
